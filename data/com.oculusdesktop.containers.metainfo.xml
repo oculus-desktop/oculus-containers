@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.oculusdesktop.containers</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Containers</name>
+  <summary>Manage Podman containers</summary>
+  <description>
+    <p>
+      See, start and stop your containers, pods, images, volumes and networks. Read logs and live resource use,
+      open a terminal inside a container, run an image with a few clicks, and deploy Kubernetes YAML.
+    </p>
+    <p>
+      Containers works with your own, rootless Podman. It is not affiliated with or endorsed by the Podman project.
+    </p>
+  </description>
+  <launchable type="desktop-id">com.oculusdesktop.containers.desktop</launchable>
+  <developer id="com.oculusdesktop">
+    <name>Oculus Desktop</name>
+  </developer>
+  <url type="homepage">https://github.com/oculus-desktop/oculus-containers</url>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="27.0" date="2026-12-22">
+      <description>
+        <p>First release.</p>
+      </description>
+    </release>
+  </releases>
+</component>

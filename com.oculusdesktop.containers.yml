@@ -1,0 +1,38 @@
+app-id: com.oculusdesktop.containers
+runtime: com.oculusdesktop.Platform
+runtime-version: '27.0'
+sdk: com.oculusdesktop.Sdk
+command: com.oculusdesktop.containers
+
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # Podman's own API socket of this person: rootless containers only
+  - --filesystem=xdg-run/podman
+  # Searching Docker Hub and other registries
+  - --share=network
+  # Registry sign-ins are kept in the Secret Service
+  - --talk-name=org.freedesktop.secrets
+
+cleanup:
+  - /include
+  - /lib/pkgconfig
+  - /lib64/pkgconfig
+  - /share/gir-1.0
+  - /share/vala
+  - '*.a'
+
+modules:
+  - name: containers
+    buildsystem: meson
+    run-tests: false
+    sources:
+      - type: dir
+        path: .
+        skip:
+          - .flatpak-builder
+          - build
+          - build-flatpak
+          - build-preview

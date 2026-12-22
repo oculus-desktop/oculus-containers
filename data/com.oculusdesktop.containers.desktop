@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Containers
+GenericName=Container Manager
+Comment=Run and manage Podman containers, images, volumes and networks
+Keywords=podman;docker;container;image;pod;kubernetes;compose;volume;
+Exec=com.oculusdesktop.containers
+Icon=com.oculusdesktop.containers
+Terminal=false
+Type=Application
+Categories=GTK;System;
+StartupNotify=true
