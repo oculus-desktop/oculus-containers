@@ -88,9 +88,9 @@ public class Containers.MainWindow : Gtk.ApplicationWindow {
         });
 
         var sidebar_header = new Gtk.HeaderBar () {
-            title_widget = new Gtk.Label ("") { visible = false },
-            decoration_layout = "close:"
+            title_widget = new Gtk.Label ("") { visible = false }
         };
+        follow_window_controls (sidebar_header, START);
         var sidebar_box = new Gtk.Box (VERTICAL, 0);
         sidebar_box.add_css_class ("sidebar");
         sidebar_box.append (sidebar_header);
@@ -129,9 +129,9 @@ public class Containers.MainWindow : Gtk.ApplicationWindow {
         prune_button.update_property (Gtk.AccessibleProperty.LABEL, _("More actions"), -1);
 
         var header = new Gtk.HeaderBar () {
-            title_widget = header_stack,
-            decoration_layout = ":maximize"
+            title_widget = header_stack
         };
+        follow_window_controls (header, END);
         header.pack_end (prune_button);
         header.pack_end (primary_button);
 
@@ -484,5 +484,19 @@ public class Containers.MainWindow : Gtk.ApplicationWindow {
             failure_open = false;
         });
         dialog.present ();
+    }
+
+    // Each header holds its own side of the person's window control layout
+    private static void follow_window_controls (Gtk.HeaderBar header, Gtk.PackType side) {
+        Gtk.Settings.get_default ().bind_property (
+            "gtk-decoration-layout", header, "decoration-layout", BindingFlags.SYNC_CREATE,
+            (binding, source, ref target) => {
+                var sides = (source.get_string () ?? "").split (":", 2);
+                var left = sides.length > 0 ? sides[0] : "";
+                var right = sides.length > 1 ? sides[1] : "";
+                target.set_string (side == Gtk.PackType.START ? left + ":" : ":" + right);
+                return true;
+            }
+        );
     }
 }
