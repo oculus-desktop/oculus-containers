@@ -1,0 +1,6 @@
+# No spec builds this app: what meson.build asks for
+pkgconfig(json-glib-1.0)
+pkgconfig(gtk4)
+pkgconfig(granite-9)
+pkgconfig(libsecret-1)
+pkgconfig(ghostty-gtk-1)
