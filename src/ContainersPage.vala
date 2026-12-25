@@ -360,10 +360,14 @@ public class Containers.ContainersPage : Containers.ListPage {
         if (container.running) {
             section.append (_("Open Shell"), "row.shell");
             section.append (_("Logs"), "row.logs");
-            section.append (container.paused ? _("Resume") : _("Pause"), "row.pause");
+            section.append (_("Pause"), "row.pause");
             section.append (_("Kill"), "row.kill");
         } else {
             section.append (_("Logs"), "row.logs");
+            // A paused container is not "running", and only resuming it brings it back
+            if (container.paused) {
+                section.append (_("Resume"), "row.pause");
+            }
         }
         menu.append_section (null, section);
         var copy = new GLib.Menu ();

@@ -31,7 +31,6 @@ core_deps = [
 ]
 
 subdir('src/podman')
-subdir('tests')
 
 if get_option('app')
     subdir('data')
@@ -40,3 +39,6 @@ if get_option('app')
 
     gnome.post_install(gtk_update_icon_cache: true, update_desktop_database: true)
 endif
+
+# After src, whose library the window's test links
+subdir('tests')

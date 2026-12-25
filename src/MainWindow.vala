@@ -278,7 +278,8 @@ public class Containers.MainWindow : Gtk.ApplicationWindow {
 
     /* ---- Places ---- */
 
-    private void show_place (string id) {
+    // Owned: callers pass shown_place itself, which the first line here replaces
+    private void show_place (owned string id) {
         shown_place = id;
         for (var index = 0; ; index++) {
             var row = sidebar.get_row_at_index (index) as Place;

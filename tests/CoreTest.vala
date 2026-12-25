@@ -3,107 +3,6 @@
  * SPDX-FileCopyrightText: 2026 Oculus Desktop
  */
 
-/* Canned answers by request line ("GET /path"), kept as bytes because frames hold NUL */
-class Answers : Object {
-    private HashTable<string, Bytes> table = new HashTable<string, Bytes> (str_hash, str_equal);
-
-    public new void set (string key, string value) {
-        table[key] = new Bytes (value.data);
-    }
-
-    public void set_bytes (string key, Bytes value) {
-        table[key] = value;
-    }
-
-    public new Bytes? get (string key) {
-        return table[key];
-    }
-}
-
-/* A libpod stand-in on a real Unix socket. Each request line maps to a canned answer. */
-class FakeServer : Object {
-    public string path;
-    private string dir;
-    private ThreadedSocketService service = new ThreadedSocketService (10);
-    public Answers answers = new Answers ();
-    public Mutex lock_ = Mutex ();
-    public GenericArray<string> seen = new GenericArray<string> ();
-
-    public FakeServer () throws GLib.Error {
-        dir = DirUtils.make_tmp ("containers-test-XXXXXX");
-        path = Path.build_filename (dir, "podman.sock");
-        service.add_address (new UnixSocketAddress (path), SocketType.STREAM, SocketProtocol.DEFAULT, null, null);
-        service.run.connect (on_incoming);
-        service.start ();
-    }
-
-    ~FakeServer () {
-        service.stop ();
-        FileUtils.remove (path);
-        DirUtils.remove (dir);
-    }
-
-    public static string ok_json (string json) {
-        return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s".printf (json.length, json);
-    }
-
-    private bool on_incoming (SocketConnection connection, Object? source) {
-        try {
-            var input = new DataInputStream (connection.input_stream) { newline_type = DataStreamNewlineType.CR_LF };
-            size_t length;
-            var request_line = input.read_line (out length);
-            int content_length = 0;
-            while (true) {
-                var line = input.read_line (out length);
-                if (line == null || line == "") {
-                    break;
-                }
-                if (line.down ().has_prefix ("content-length:")) {
-                    content_length = int.parse (line.substring (15).strip ());
-                }
-            }
-            var body = "";
-            if (content_length > 0) {
-                var bytes = input.read_bytes (content_length);
-                body = text_of (bytes);
-            }
-            lock_.lock ();
-            seen.add (request_line + "\n" + body);
-            var answer = answers.get (request_line.split (" HTTP/")[0]);
-            lock_.unlock ();
-            if (answer == null) {
-                answer = new Bytes (("HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 31\r\n\r\n" +
-                                     "{\"message\":\"no such container\"}").data);
-            }
-            var upgrade = ((string) Bytes.unref_to_data (new Bytes (answer.get_data ()[0:12]))).has_prefix ("HTTP/1.1 101");
-            if (upgrade) {
-                // An exec session: say hello, then echo what comes in until the client stops
-                connection.output_stream.write_all (answer.get_data (), null);
-                var buffer = new uint8[256];
-                while (true) {
-                    var n = input.read (buffer);
-                    if (n <= 0) {
-                        break;
-                    }
-                    connection.output_stream.write_all (buffer[0:n], null);
-                }
-            } else {
-                connection.output_stream.write_all (answer.get_data (), null);
-            }
-            connection.close ();
-        } catch (GLib.Error e) {
-            // The client went away: nothing to answer
-        }
-        return true;
-    }
-}
-
-string text_of (Bytes bytes) {
-    var copy = new uint8[bytes.length + 1];
-    Memory.copy (copy, bytes.get_data (), bytes.length);
-    return (string) copy;
-}
-
 void finish (MainLoop loop, GLib.Error? failure) {
     if (failure != null) {
         Test.message ("%s", failure.message);
@@ -299,8 +198,314 @@ FakeServer make_server () {
     }
 }
 
+const string BASE = "/v5.0.0/libpod";
+
+void test_model_parsing () {
+    var volume = Podman.Volume.from_json (Podman.Jx.parse_object (
+        """{"Name":"data","Mountpoint":"/v/data","CreatedAt":"2026-12-17T03:13:30Z","Anonymous":true,"MountCount":2}"""));
+    assert_cmpstr (volume.name, CompareOperator.EQ, "data");
+    assert_cmpstr (volume.driver, CompareOperator.EQ, "local");
+    assert_true (volume.anonymous);
+    assert_cmpint (volume.mounts, CompareOperator.EQ, 2);
+    assert_true (volume.size == -1);
+    assert_true (volume.created == new DateTime.utc (2026, 12, 17, 3, 13, 30).to_unix ());
+
+    var network = Podman.Network.from_json (Podman.Jx.parse_object (
+        """{"name":"podman","id":"n1","driver":"bridge","internal":false,"dns_enabled":true,
+            "subnets":[{"subnet":"10.88.0.0/16"},{"subnet":"fd00::/64"}]}"""));
+    assert_true (network.is_default);
+    assert_true (network.dns_enabled);
+    assert_false (network.internal);
+    assert_cmpstr (string.joinv (",", network.subnets), CompareOperator.EQ, "10.88.0.0/16,fd00::/64");
+    assert_true (network.created == 0);
+
+    var pod = Podman.Pod.from_json (Podman.Jx.parse_object (
+        """{"Id":"p1","Name":"shop","Status":"Running","Containers":[{"Id":"a"},{"Id":"b"}]}"""));
+    assert_true (pod.running);
+    assert_cmpstr (string.joinv (",", pod.container_ids), CompareOperator.EQ, "a,b");
+
+    var official = Podman.SearchResult.from_json (Podman.Jx.parse_object (
+        """{"Name":"docker.io/library/nginx","Stars":20,"Official":"[OK]","Description":"web"}"""));
+    assert_true (official.official);
+    assert_cmpint (official.stars, CompareOperator.EQ, 20);
+    assert_false (Podman.SearchResult.from_json (Podman.Jx.parse_object ("""{"Name":"x","Official":""}""")).official);
+
+    var untagged = Podman.Image.from_json (Podman.Jx.parse_object (
+        """{"Id":"0123456789abcdef","RepoTags":null,"Dangling":true,"Containers":1}"""));
+    assert_cmpstr (untagged.title, CompareOperator.EQ, "<none> (0123456789ab)");
+    assert_true (untagged.dangling);
+}
+
+void test_aspire_and_health () {
+    var container = Podman.Container.from_json (Podman.Jx.parse_object (
+        """{"Id":"abcdefabcdefabcdef","State":"paused","Status":"Up (unhealthy)",
+            "Networks":["podman","aspire-persistent-network-6ec612eb-Mojo"],
+            "Labels":{"com.microsoft.developer.usvc-dev.creatorProcessId":"42",
+                      "com.microsoft.developer.usvc-dev.persistent":"true"}}"""));
+    assert_cmpstr (container.name, CompareOperator.EQ, "abcdefabcdef");
+    assert_true (container.paused);
+    assert_true (container.is_aspire);
+    assert_true (container.aspire_persistent);
+    assert_cmpstr (container.aspire_run, CompareOperator.EQ, "42");
+    assert_cmpstr (container.aspire_app, CompareOperator.EQ, "Mojo");
+    assert_true (container.health == Podman.Health.UNHEALTHY);
+    assert_null (container.compose_project);
+    container.status = "Up (health: starting)";
+    assert_true (container.health == Podman.Health.STARTING);
+    container.status = "Up";
+    assert_true (container.health == Podman.Health.NONE);
+    var plain = new Podman.Container ();
+    assert_false (plain.is_aspire);
+    assert_cmpstr (plain.aspire_app, CompareOperator.EQ, "");
+    assert_null (Podman.Jx.parse_object ("[1]"));
+    assert_null (Podman.Jx.parse_object ("{"));
+}
+
+void test_socket_path () {
+    var before = Environment.get_variable ("CONTAINERS_PODMAN_SOCKET");
+    Environment.set_variable ("CONTAINERS_PODMAN_SOCKET", "/somewhere/else.sock", true);
+    assert_cmpstr (new Podman.Client ().http.socket_path, CompareOperator.EQ, "/somewhere/else.sock");
+    Environment.unset_variable ("CONTAINERS_PODMAN_SOCKET");
+    assert_true (Podman.Http.default_socket_path ().has_suffix ("/podman/podman.sock"));
+    if (before != null) {
+        Environment.set_variable ("CONTAINERS_PODMAN_SOCKET", before, true);
+    }
+}
+
+async void check_changes (Podman.Client client, FakeServer server) throws GLib.Error {
+    server.accept_changes = true;
+    server.answers["GET " + BASE + "/containers/web/json"] = FakeServer.ok_json ("{\"Id\":\"web-id\"}");
+    assert_cmpstr ((yield client.inspect_container ("web")).get_string_member ("Id"), CompareOperator.EQ, "web-id");
+
+    server.answers["POST " + BASE + "/containers/prune"] = FakeServer.ok_json ("[{\"Id\":\"a\"},{\"Id\":\"b\"}]");
+    assert_cmpint (yield client.prune_containers (), CompareOperator.EQ, 2);
+
+    yield client.container_action ("web", "stop");
+    assert_cmpint (server.count ("POST " + BASE + "/containers/web/stop?timeout=10"), CompareOperator.EQ, 1);
+    yield client.rename_container ("web", "new name");
+    assert_cmpint (server.count ("POST " + BASE + "/containers/web/rename?name=new%20name"), CompareOperator.EQ, 1);
+    yield client.remove_image ("sha256:1", true);
+    assert_cmpint (server.count ("DELETE " + BASE + "/images/sha256%3A1?force=true"), CompareOperator.EQ, 1);
+    yield client.tag_image ("img", "localhost/app", "v1");
+    assert_cmpint (server.count ("POST " + BASE + "/images/img/tag?repo=localhost%2Fapp&tag=v1"), CompareOperator.EQ, 1);
+    yield client.prune_images (true);
+    assert_cmpint (server.count ("POST " + BASE + "/images/prune?all=true"), CompareOperator.EQ, 1);
+    yield client.create_volume ("say \"hi\"");
+    assert_cmpstr (server.body_of ("POST " + BASE + "/volumes/create"), CompareOperator.EQ, "{\"Name\":\"say \\\"hi\\\"\"}");
+    yield client.remove_volume ("data");
+    assert_cmpint (server.count ("DELETE " + BASE + "/volumes/data?force=false"), CompareOperator.EQ, 1);
+    yield client.prune_volumes ();
+    assert_cmpint (server.count ("POST " + BASE + "/volumes/prune"), CompareOperator.EQ, 1);
+    yield client.create_network ("backend");
+    assert_cmpstr (server.body_of ("POST " + BASE + "/networks/create"), CompareOperator.EQ,
+                   "{\"name\":\"backend\",\"dns_enabled\":true}");
+    yield client.remove_network ("backend", true);
+    assert_cmpint (server.count ("DELETE " + BASE + "/networks/backend?force=true"), CompareOperator.EQ, 1);
+    yield client.prune_networks ();
+    assert_cmpint (server.count ("POST " + BASE + "/networks/prune"), CompareOperator.EQ, 1);
+    yield client.pod_action ("p1", "restart");
+    assert_cmpint (server.count ("POST " + BASE + "/pods/p1/restart"), CompareOperator.EQ, 1);
+    yield client.remove_pod ("p1");
+    assert_cmpint (server.count ("DELETE " + BASE + "/pods/p1?force=true"), CompareOperator.EQ, 1);
+
+    server.answers["GET " + BASE + "/containers/web/archive?path=%2Fetc"] = FakeServer.ok_json ("tar-bytes");
+    assert_cmpstr (text_of (yield client.archive ("web", "/etc")), CompareOperator.EQ, "tar-bytes");
+    yield client.put_archive ("web", "/tmp", new Bytes ("new-tar".data));
+    assert_cmpstr (server.body_of ("PUT " + BASE + "/containers/web/archive?path=%2Ftmp"), CompareOperator.EQ, "new-tar");
+
+    server.answers["POST " + BASE + "/play/kube?start=false&replace=true"] =
+        FakeServer.ok_json ("{\"Pods\":[{\"ID\":\"one\"},{\"ID\":\"two\"}]}");
+    var made = yield client.play_kube (new Bytes ("kind: Pod".data), false, true);
+    assert_cmpstr (string.joinv (",", made), CompareOperator.EQ, "one,two");
+    yield client.down_kube (new Bytes ("kind: Pod".data));
+    assert_cmpstr (server.body_of ("DELETE " + BASE + "/play/kube"), CompareOperator.EQ, "kind: Pod");
+}
+
+async void check_lists (Podman.Client client, FakeServer server) throws GLib.Error {
+    server.answers["GET " + BASE + "/volumes/json"] = FakeServer.ok_json ("[{\"Name\":\"a\"},{\"Name\":\"b\"}]");
+    server.answers["GET " + BASE + "/system/df"] = FakeServer.ok_json ("{\"Volumes\":[{\"VolumeName\":\"b\",\"Size\":512}]}");
+    var volumes = yield client.volumes ();
+    yield client.fill_volume_sizes (volumes);
+    assert_true (volumes[0].size == -1);
+    assert_true (volumes[1].size == 512);
+
+    server.answers["GET " + BASE + "/networks/json"] = FakeServer.ok_json ("[{\"name\":\"backend\"}]");
+    assert_cmpstr ((yield client.networks ())[0].name, CompareOperator.EQ, "backend");
+    server.answers["GET " + BASE + "/pods/json"] = FakeServer.ok_json ("[{\"Name\":\"shop\"}]");
+    assert_cmpstr ((yield client.pods ())[0].name, CompareOperator.EQ, "shop");
+    server.answers["GET " + BASE + "/images/search?term=web%20server&limit=25"] = FakeServer.ok_json ("[{\"Name\":\"nginx\"}]");
+    assert_cmpstr ((yield client.search_images ("web server"))[0].name, CompareOperator.EQ, "nginx");
+
+    server.answers["GET " + BASE + "/containers/stats?stream=false&containers=a&containers=b"] =
+        FakeServer.ok_json ("{\"Stats\":[{\"ContainerID\":\"b\",\"PIDs\":9}]}");
+    var samples = yield client.stats_once ({ "a", "b" });
+    assert_cmpuint (samples.size (), CompareOperator.EQ, 1);
+    assert_true (samples["b"].pids == 9);
+    assert_cmpuint ((yield client.stats_once ({})).size (), CompareOperator.EQ, 0);
+
+    // A terminal's log is plain bytes, passed on as they are
+    server.answers["GET " + BASE + "/containers/web/logs?stdout=true&stderr=true&follow=false&tail=all&timestamps=true"] =
+        FakeServer.ok_json ("plain text");
+    var output = new StringBuilder ();
+    yield client.logs ("web", false, -1, true, true, (stream, payload) => { output.append (text_of (payload)); });
+    assert_cmpstr (output.str, CompareOperator.EQ, "plain text");
+
+    // A chunk may carry an extension and the last one trailers
+    server.answers["GET " + BASE + "/containers/json?all=true"] =
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;name=x\r\n[]\r\n0\r\nX-Trailer: 1\r\n\r\n";
+    assert_cmpuint ((yield client.containers ()).length, CompareOperator.EQ, 0);
+
+    server.answers["POST " + BASE + "/images/pull?reference=ghcr.io%2Fme%2Fapp"] =
+        "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nnot json\n{\"stream\":\"done\\n\"}\n";
+    var progress = new StringBuilder ();
+    yield client.pull_image ("ghcr.io/me/app", (line) => { progress.append (line); }, "c2VjcmV0");
+    assert_cmpstr (progress.str, CompareOperator.EQ, "done");
+    assert_true ("X-Registry-Auth: c2VjcmV0\n" in server.last_headers);
+}
+
+async string failure_of (Podman.Client client, FakeServer server, string answer) {
+    server.answers["GET " + BASE + "/pods/json"] = answer;
+    try {
+        yield client.pods ();
+    } catch (Podman.ApiError.CONFLICT e) {
+        return "conflict:" + e.message;
+    } catch (Podman.ApiError.FAILED e) {
+        return "failed:" + e.message;
+    } catch (Podman.ApiError.PROTOCOL e) {
+        return "protocol:" + e.message;
+    } catch (GLib.Error e) {
+        return "other:" + e.message;
+    }
+    return "none";
+}
+
+async void check_errors (Podman.Client client, FakeServer server) throws GLib.Error {
+    assert_cmpstr (yield failure_of (client, server,
+        "HTTP/1.1 409 Conflict\r\nContent-Length: 19\r\n\r\n{\"message\":\"busy\"}\n"), CompareOperator.EQ, "conflict:busy");
+    assert_cmpstr (yield failure_of (client, server, "HTTP/1.1 500 Oops\r\nContent-Length: 0\r\n\r\n"),
+                   CompareOperator.EQ, "failed:HTTP 500");
+    assert_cmpstr (yield failure_of (client, server, "HTTP/1.1 500 Oops\r\nContent-Length: 6\r\n\r\nbroken"),
+                   CompareOperator.EQ, "failed:broken");
+    assert_cmpstr (yield failure_of (client, server, "SSH-2.0-nothing\r\n\r\n"), CompareOperator.EQ,
+                   "protocol:Not an HTTP answer");
+    assert_cmpstr (yield failure_of (client, server, ""), CompareOperator.EQ, "protocol:The service closed the connection");
+
+    // An error status on a long answer or an upgrade is thrown too
+    try {
+        yield client.events ((type, action, name) => { assert_not_reached (); });
+        assert_not_reached ();
+    } catch (Podman.ApiError.FAILED e) {
+        assert_cmpstr (e.message, CompareOperator.EQ, "no events");
+    }
+    try {
+        yield client.exec_start ("gone");
+        assert_not_reached ();
+    } catch (Podman.ApiError.NOT_FOUND e) {
+        assert_cmpstr (e.message, CompareOperator.EQ, "no such container");
+    }
+}
+
+uint8[] frame (uint8 stream, string text) {
+    var bytes = new ByteArray ();
+    bytes.append ({ stream, 0, 0, 0, 0, 0, 0, (uint8) text.length });
+    bytes.append (text.data);
+    return bytes.data[0:bytes.len];
+}
+
+/* The stand-in accepts in this main loop, so the wait for the child has to run it */
+void talk (Subprocess process, Bytes? input, out Bytes output, out Bytes errors) {
+    var loop = new MainLoop ();
+    Bytes? got = null;
+    Bytes? failed = null;
+    process.communicate_async.begin (input, null, (obj, res) => {
+        try {
+            process.communicate_async.end (res, out got, out failed);
+        } catch (GLib.Error e) {
+            error ("%s", e.message);
+        }
+        loop.quit ();
+    });
+    loop.run ();
+    output = got;
+    errors = failed;
+}
+
+/* The console's relay as the terminal runs it, but on pipes: this program started again with --exec-bridge */
+void test_exec_bridge () {
+    var server = make_server ();
+    var answer = new ByteArray ();
+    answer.append ("HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n".data);
+    answer.append (frame (1, "out\n"));
+    answer.append (frame (2, "err\n"));
+    server.answers.set_bytes ("POST " + BASE + "/exec/exec1/start", ByteArray.free_to_bytes ((owned) answer));
+    try {
+        var launcher = new SubprocessLauncher (SubprocessFlags.STDIN_PIPE | SubprocessFlags.STDOUT_PIPE |
+                                               SubprocessFlags.STDERR_PIPE);
+        launcher.setenv ("CONTAINERS_PODMAN_SOCKET", server.path, true);
+        var process = launcher.spawnv ({ self, "--exec-bridge", "web", "cat" });
+        // The stand-in echoes what is piped in, so a frame sent there comes back as output
+        Bytes output, errors;
+        talk (process, new Bytes (frame (1, "typed")), out output, out errors);
+        assert_cmpstr (text_of (output), CompareOperator.EQ, "out\ntyped");
+        assert_cmpstr (text_of (errors), CompareOperator.EQ, "err\n");
+        assert_cmpint (process.get_exit_status (), CompareOperator.EQ, 3);
+        var body = server.body_of ("POST " + BASE + "/containers/web/exec");
+        assert_true ("\"Tty\":false" in body);
+        assert_true ("\"Cmd\":[\"cat\"]" in body);
+
+        launcher.setenv ("CONTAINERS_PODMAN_SOCKET", server.path + ".missing", true);
+        process = launcher.spawnv ({ self, "--exec-bridge", "web", "cat" });
+        talk (process, new Bytes (new uint8[0]), out output, out errors);
+        assert_cmpint (process.get_exit_status (), CompareOperator.EQ, 125);
+        assert_cmpuint ((uint) errors.length, CompareOperator.GT, 0);
+    } catch (GLib.Error e) {
+        error ("%s", e.message);
+    }
+}
+
+delegate void AsyncStart (Podman.Client client, FakeServer server, AsyncReadyCallback done);
+
+string self;
+
+void run_async (owned AsyncStart start, owned AsyncEnd end) {
+    var server = make_server ();
+    var loop = new MainLoop ();
+    start (new Podman.Client (new Podman.Http (server.path)), server, (obj, res) => {
+        try {
+            end (res);
+            finish (loop, null);
+        } catch (GLib.Error e) {
+            finish (loop, e);
+        }
+    });
+    loop.run ();
+}
+
+delegate void AsyncEnd (AsyncResult res) throws GLib.Error;
+
 int main (string[] args) {
+    if (args.length > 2 && args[1] == "--exec-bridge") {
+        return Podman.ExecBridge.run_blocking (args[2], args[3:args.length]);
+    }
+    self = args[0];
     Test.init (ref args);
+    Test.add_func ("/models/parse", test_model_parsing);
+    Test.add_func ("/models/aspire-health", test_aspire_and_health);
+    Test.add_func ("/http/socket-path", test_socket_path);
+    Test.add_func ("/exec/bridge", test_exec_bridge);
+    Test.add_func ("/client/changes", () => {
+        run_async ((c, s, done) => { check_changes.begin (c, s, done); }, (res) => { check_changes.end (res); });
+    });
+    Test.add_func ("/client/lists", () => {
+        run_async ((c, s, done) => { check_lists.begin (c, s, done); }, (res) => { check_lists.end (res); });
+    });
+    Test.add_func ("/client/errors", () => {
+        run_async ((c, s, done) => {
+            s.answers["GET " + BASE + "/events?stream=true"] =
+                "HTTP/1.1 500 Oops\r\nContent-Length: 23\r\n\r\n{\"message\":\"no events\"}";
+            check_errors.begin (c, s, done);
+        }, (res) => { check_errors.end (res); });
+    });
     Test.add_func ("/frames", test_frames);
     Test.add_func ("/lines", test_lines);
     Test.add_func ("/ports", test_ports);
