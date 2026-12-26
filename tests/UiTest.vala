@@ -310,6 +310,63 @@ class Fixture {
     }
 }
 
+/* The window of the running case */
+Fixture f;
+
+/* ---- The cases' fixtures ---- */
+
+/* A stand-in Podman with nothing left over from earlier cases and, if asked, the application's window on it */
+class Case {
+    private unowned TestFunc body;
+    private bool window;
+    private bool ready = false;
+
+    public Case (TestFunc body, bool window) {
+        this.body = body;
+        this.window = window;
+    }
+
+    public void set_up () {
+        FileUtils.remove (browser_log);
+        FileUtils.remove (root + "/keyring");
+        if (window) {
+            f = new Fixture ();
+        } else {
+            make_podman ();
+        }
+        ready = true;
+    }
+
+    public void run () {
+        body ();
+    }
+
+    /* GLib also calls this when it frees a case that never ran */
+    public void tear_down () {
+        if (!ready) {
+            return;
+        }
+        ready = false;
+        Environment.unset_variable ("CONTAINERS_SCREENSHOT");
+        if (window) {
+            f.end ();
+            f = null;
+        } else {
+            close_windows ();
+            server.shut_down ();
+            settle (100);
+        }
+    }
+}
+
+GenericArray<Case> cases;
+
+void add (TestSuite suite, string name, TestFunc body, bool window = true) {
+    var fixture = new Case (body, window);
+    cases.add (fixture);
+    suite.add (new TestCase (name, fixture.set_up, (TestFixtureFunc) fixture.run, fixture.tear_down));
+}
+
 /* ---- Small things ---- */
 
 void test_words () {
@@ -389,7 +446,6 @@ void test_aspire_addresses () {
 /* ---- The store ---- */
 
 void test_store () {
-    make_podman ();
     var store = new Store ();
     var changes = 0;
     var failures = new GenericArray<string> ();
@@ -469,13 +525,11 @@ void test_store () {
     wait_until (() => !store.available, "Podman to be missed");
     assert_true (store.loaded);
     store.stop ();
-    settle (100);
 }
 
 /* ---- The containers page ---- */
 
 void test_window_lists () {
-    var f = new Fixture ();
     wait_until (() => f.shown () == "pages", "the lists");
     var words = text_in (f.window);
     assert_true ("Rootless Podman 6.2.1 · 5 running · 3 images" in words);
@@ -535,11 +589,9 @@ void test_window_lists () {
     assert_true (offer.visible);
     offer.clicked ();
     wait_until (() => find_window (typeof (RunDialog)) != null, "the run dialog");
-    f.end ();
 }
 
 void test_container_actions () {
-    var f = new Fixture ();
     var page = f.page ("containers");
     var web = row_of (page, "web");
 
@@ -598,11 +650,9 @@ void test_container_actions () {
     settle ();
     click (row_of (page, "web"), "8080→80");
     wait_until (() => "http://localhost:8080\n" in browser_opened (), "the browser");
-    f.end ();
 }
 
 void test_groups () {
-    var f = new Fixture ();
     var page = f.page ("containers");
 
     click (row_of (page, "shop"), "Start All");
@@ -639,7 +689,6 @@ void test_groups () {
     settle ();
     assert_cmpint (server.count ("DELETE " + BASE + "/containers/redis-id"), CompareOperator.EQ, 0);
     assert_cmpint (server.count ("DELETE " + BASE + "/containers/new-id"), CompareOperator.EQ, 0);
-    f.end ();
 }
 
 /* Picks in the file chooser GTK shows when there is no portal */
@@ -664,7 +713,6 @@ void choose (File file, bool folder) {
 }
 
 void test_dashboard () {
-    var f = new Fixture ();
     var page = f.page ("containers");
     Aspire.remember ("Mojo", null);
 
@@ -705,13 +753,11 @@ void test_dashboard () {
     click (dialog, "Choose App Host Folder…");
     choose (File.new_for_path (empty), true);
     answer ("No address found", Gtk.ResponseType.CLOSE);
-    f.end ();
 }
 
 /* ---- The other pages ---- */
 
 void test_pages () {
-    var f = new Fixture ();
 
     f.show ("pods");
     var pods = f.page ("pods");
@@ -823,11 +869,9 @@ void test_pages () {
     server.shut_down ();
     wait_until (() => f.shown () == "unavailable", "the notice that Podman is gone");
     assert_true ("Podman is not connected" in text_in (f.window));
-    f.end ();
 }
 
 void test_deploy () {
-    var f = new Fixture ();
     f.show ("pods");
     var path = Path.build_filename (root, "shop.yaml");
     write_file (path, "kind: Pod\n");
@@ -841,7 +885,6 @@ void test_deploy () {
     confirm.response (Gtk.ResponseType.ACCEPT);
     f.sent ("POST " + BASE + "/play/kube?start=false&replace=true");
     assert_cmpstr (server.body_of ("POST " + BASE + "/play/kube"), CompareOperator.EQ, "kind: Pod\n");
-    f.end ();
 }
 
 string keyring_contents () {
@@ -868,7 +911,6 @@ bool is_signed_in (string registry) {
 }
 
 void test_browse_and_sign_in () {
-    var f = new Fixture ();
     f.show ("browse");
     var browse = (BrowsePage) f.page ("browse");
     var placeholder = (Granite.Placeholder) one (browse, typeof (Granite.Placeholder));
@@ -953,7 +995,6 @@ void test_browse_and_sign_in () {
     entry_of (message ("Pull an Image"), "docker.io/library/nginx:latest").text = "absent";
     answer ("Pull an Image", Gtk.ResponseType.ACCEPT);
     assert_cmpstr (message ("“absent” could not be pulled").secondary_text, CompareOperator.EQ, "no such container");
-    f.end ();
 }
 
 /* ---- One container ---- */
@@ -992,7 +1033,6 @@ void assert_containers_header (Fixture f) {
 }
 
 void test_container_page () {
-    var f = new Fixture ();
     serve ("/containers/web-id/json", """{"Id":"web-id","ImageName":"nginx","Created":"yesterday",
         "Config":{"Cmd":["nginx","-g"],"WorkingDir":"/srv","User":"","Env":["MODE=prod","EMPTY=","BARE"],"Tty":false},
         "HostConfig":{"RestartPolicy":{"Name":"always"}},
@@ -1122,13 +1162,11 @@ void test_container_page () {
     f.act ("back");
     assert_cmpstr (f.shown (), CompareOperator.EQ, "pages");
     assert_containers_header (f);
-    f.end ();
 }
 
 /* ---- Running an image ---- */
 
 void test_run_dialog () {
-    var f = new Fixture ();
     f.act ("run-image");
     var dialog = (RunDialog) find_window (typeof (RunDialog));
     var run = find_button (dialog, "Run");
@@ -1230,12 +1268,10 @@ void test_run_dialog () {
     message ("“absent” could not be pulled");
     wait_until (() => find_window (typeof (RunDialog)) == null, "the dialog to close");
     assert_cmpint (server.count ("POST " + BASE + "/containers/create"), CompareOperator.EQ, created);
-    f.end ();
 }
 
 /* The application itself, as the off-screen screenshots drive it */
 void test_application () {
-    make_podman ();
     var shots = Path.build_filename (root, "shots");
     Environment.set_variable ("CONTAINERS_SCREENSHOT", shots, true);
     Environment.set_variable ("CONTAINERS_STEPS", "containers,search:ng,container:web:inspect,run-test", true);
@@ -1255,10 +1291,6 @@ void test_application () {
     var spec = Podman.Jx.parse_object (server.body_of ("POST " + BASE + "/containers/create"));
     assert_cmpstr (spec.get_string_member ("name"), CompareOperator.EQ, "containers-test-run");
     assert_cmpstr (spec.get_object_member ("env").get_string_member ("GREETING"), CompareOperator.EQ, "hello");
-    Environment.unset_variable ("CONTAINERS_SCREENSHOT");
-    close_windows ();
-    server.shut_down ();
-    settle (100);
 }
 
 int main (string[] args) {
@@ -1319,18 +1351,28 @@ int main (string[] args) {
 
     Test.add_func ("/words", test_words);
     Test.add_func ("/aspire/addresses", test_aspire_addresses);
-    Test.add_func ("/store", test_store);
-    Test.add_func ("/window/lists", test_window_lists);
-    Test.add_func ("/window/container-actions", test_container_actions);
-    Test.add_func ("/window/groups", test_groups);
-    Test.add_func ("/window/dashboard", test_dashboard);
-    Test.add_func ("/window/pages", test_pages);
-    Test.add_func ("/window/deploy", test_deploy);
-    Test.add_func ("/window/browse-and-sign-in", test_browse_and_sign_in);
-    Test.add_func ("/window/container", test_container_page);
-    Test.add_func ("/window/run", test_run_dialog);
-    Test.add_func ("/application", test_application);
+    cases = new GenericArray<Case> ();
+    var window_suite = new TestSuite ("window");
+    add (window_suite, "lists", test_window_lists);
+    add (window_suite, "container-actions", test_container_actions);
+    add (window_suite, "groups", test_groups);
+    add (window_suite, "dashboard", test_dashboard);
+    add (window_suite, "pages", test_pages);
+    add (window_suite, "deploy", test_deploy);
+    add (window_suite, "browse-and-sign-in", test_browse_and_sign_in);
+    add (window_suite, "container", test_container_page);
+    add (window_suite, "run", test_run_dialog);
+    TestSuite.get_root ().add_suite ((owned) window_suite);
+    var podman = new TestSuite ("podman");
+    add (podman, "store", test_store, false);
+    add (podman, "application", test_application, false);
+    TestSuite.get_root ().add_suite ((owned) podman);
     var result = Test.run ();
     bus.stop ();
+    try {
+        new Subprocess (SubprocessFlags.NONE, "rm", "-rf", root).wait_check ();
+    } catch (GLib.Error e) {
+        warning (e.message);
+    }
     return result;
 }

@@ -432,7 +432,6 @@ void talk (Subprocess process, Bytes? input, out Bytes output, out Bytes errors)
 
 /* The console's relay as the terminal runs it, but on pipes: this program started again with --exec-bridge */
 void test_exec_bridge () {
-    var server = make_server ();
     var answer = new ByteArray ();
     answer.append ("HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n".data);
     answer.append (frame (1, "out\n"));
@@ -468,7 +467,6 @@ delegate void AsyncStart (Podman.Client client, FakeServer server, AsyncReadyCal
 string self;
 
 void run_async (owned AsyncStart start, owned AsyncEnd end) {
-    var server = make_server ();
     var loop = new MainLoop ();
     start (new Podman.Client (new Podman.Http (server.path)), server, (obj, res) => {
         try {
@@ -483,6 +481,45 @@ void run_async (owned AsyncStart start, owned AsyncEnd end) {
 
 delegate void AsyncEnd (AsyncResult res) throws GLib.Error;
 
+/* The server of the running case */
+FakeServer server;
+
+/* A case with a stand-in Podman of its own, shut down afterwards */
+class Fixture {
+    private TestFunc body;
+    private bool ready = false;
+
+    public Fixture (owned TestFunc body) {
+        this.body = (owned) body;
+    }
+
+    public void set_up () {
+        server = make_server ();
+        ready = true;
+    }
+
+    public void run () {
+        body ();
+    }
+
+    /* GLib also calls this when it frees a case that never ran */
+    public void tear_down () {
+        if (ready) {
+            ready = false;
+            server.shut_down ();
+            server = null;
+        }
+    }
+}
+
+GenericArray<Fixture> fixtures;
+
+void add (TestSuite suite, string name, owned TestFunc body) {
+    var fixture = new Fixture ((owned) body);
+    fixtures.add (fixture);
+    suite.add (new TestCase (name, fixture.set_up, (TestFixtureFunc) fixture.run, fixture.tear_down));
+}
+
 int main (string[] args) {
     if (args.length > 2 && args[1] == "--exec-bridge") {
         return Podman.ExecBridge.run_blocking (args[2], args[3:args.length]);
@@ -492,27 +529,25 @@ int main (string[] args) {
     Test.add_func ("/models/parse", test_model_parsing);
     Test.add_func ("/models/aspire-health", test_aspire_and_health);
     Test.add_func ("/http/socket-path", test_socket_path);
-    Test.add_func ("/exec/bridge", test_exec_bridge);
-    Test.add_func ("/client/changes", () => {
+    fixtures = new GenericArray<Fixture> ();
+    var exec_suite = new TestSuite ("exec");
+    add (exec_suite, "bridge", test_exec_bridge);
+    TestSuite.get_root ().add_suite ((owned) exec_suite);
+    var client = new TestSuite ("client");
+    add (client, "changes", () => {
         run_async ((c, s, done) => { check_changes.begin (c, s, done); }, (res) => { check_changes.end (res); });
     });
-    Test.add_func ("/client/lists", () => {
+    add (client, "lists", () => {
         run_async ((c, s, done) => { check_lists.begin (c, s, done); }, (res) => { check_lists.end (res); });
     });
-    Test.add_func ("/client/errors", () => {
+    add (client, "errors", () => {
         run_async ((c, s, done) => {
             s.answers["GET " + BASE + "/events?stream=true"] =
                 "HTTP/1.1 500 Oops\r\nContent-Length: 23\r\n\r\n{\"message\":\"no events\"}";
             check_errors.begin (c, s, done);
         }, (res) => { check_errors.end (res); });
     });
-    Test.add_func ("/frames", test_frames);
-    Test.add_func ("/lines", test_lines);
-    Test.add_func ("/ports", test_ports);
-    Test.add_func ("/containers/parse", test_container_parsing);
-    Test.add_func ("/stats/parse", test_stats_parsing);
-    Test.add_func ("/client/calls", () => {
-        var server = make_server ();
+    add (client, "calls", () => {
         var loop = new MainLoop ();
         check_client.begin (new Podman.Client (new Podman.Http (server.path)), server, (obj, res) => {
             try {
@@ -524,8 +559,7 @@ int main (string[] args) {
         });
         loop.run ();
     });
-    Test.add_func ("/client/streams", () => {
-        var server = make_server ();
+    add (client, "streams", () => {
         var loop = new MainLoop ();
         check_streams.begin (new Podman.Client (new Podman.Http (server.path)), server, (obj, res) => {
             try {
@@ -537,8 +571,7 @@ int main (string[] args) {
         });
         loop.run ();
     });
-    Test.add_func ("/client/exec", () => {
-        var server = make_server ();
+    add (client, "exec", () => {
         var loop = new MainLoop ();
         check_exec.begin (new Podman.Client (new Podman.Http (server.path)), server, (obj, res) => {
             try {
@@ -550,8 +583,7 @@ int main (string[] args) {
         });
         loop.run ();
     });
-    Test.add_func ("/client/unavailable", () => {
-        var server = make_server ();
+    add (client, "unavailable", () => {
         var loop = new MainLoop ();
         check_unavailable.begin (new Podman.Client (new Podman.Http (server.path + ".missing")), server, (obj, res) => {
             try {
@@ -563,5 +595,11 @@ int main (string[] args) {
         });
         loop.run ();
     });
+    TestSuite.get_root ().add_suite ((owned) client);
+    Test.add_func ("/frames", test_frames);
+    Test.add_func ("/lines", test_lines);
+    Test.add_func ("/ports", test_ports);
+    Test.add_func ("/containers/parse", test_container_parsing);
+    Test.add_func ("/stats/parse", test_stats_parsing);
     return Test.run ();
 }
